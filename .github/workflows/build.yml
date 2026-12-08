@@ -1,0 +1,107 @@
+name: Build Kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - dec
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Maximize Build Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h
+
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev libelf-dev lz4 python3 rsync zip zstd cpio binutils
+
+      - name: Cache AOSP Clang 20.0.0 (r547379)
+        id: cache-clang
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: aosp-clang-r547379
+
+      - name: Setup AOSP Clang 20.0.0 (r547379)
+        if: steps.cache-clang.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p clang
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz -O clang.tar.gz
+          tar -xzf clang.tar.gz -C clang
+          rm clang.tar.gz
+
+      - name: Add Clang to PATH
+        run: echo "$GITHUB_WORKSPACE/clang/bin" >> $GITHUB_PATH
+
+      - name: Compile Kernel
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER="jrjmt"
+          export KBUILD_BUILD_HOST="github-ci"
+
+          clang --version
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 blu_spark_defconfig
+          make -j$(nproc --all) O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 Image modules
+
+      - name: Verify Kernel Banner & Clang Version
+        run: |
+          BANNER=$(strings out/arch/arm64/boot/Image | grep "Linux version" | head -n 1)
+          echo "Detected Banner: $BANNER"
+
+          echo "### Kernel Build Verification" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`text" >> $GITHUB_STEP_SUMMARY
+          echo "$BANNER" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+          if echo "$BANNER" | grep -q "clang version 20.0.0"; then
+            echo "::notice title=Toolchain Verified::Banner kernel valid using Clang 20.0.0"
+          else
+            echo "::error title=Toolchain Mismatch::Banner kernel not valid using Clang 20.0.0!"
+            exit 1
+          fi
+
+      - name: Push Prebuilts to Target Repo
+        env:
+          TARGET_REPO: Google-Pixel-6-Series/android_device_google_raviole-kernels
+          TARGET_BRANCH: dc
+        run: |
+          git clone --depth=1 "https://jrjmt:${{ secrets.BUILD_KERNEL }}@github.com/${TARGET_REPO}.git" target_repo
+          cd target_repo
+
+          git checkout -B "$TARGET_BRANCH"
+
+          mkdir -p 6.1
+          rm -rf 6.1/*
+
+          cp -f ../out/arch/arm64/boot/Image 6.1/Image
+          lz4 -B6 --content-size -f ../out/arch/arm64/boot/Image 6.1/Image.lz4
+          gzip -c -9 ../out/arch/arm64/boot/Image > 6.1/Image.gz
+
+          [ -f ../out/arch/arm64/boot/dtbo.img ] && cp -f ../out/arch/arm64/boot/dtbo.img 6.1/
+          [ -f ../out/System.map ] && cp -f ../out/System.map 6.1/
+
+          find ../out -name "*.ko" -exec cp -f {} 6.1/ \;
+          shopt -s nullglob
+          kos=(6.1/*.ko)
+          if [ ${#kos[@]} -gt 0 ]; then
+            "$GITHUB_WORKSPACE/clang/bin/llvm-strip" --strip-debug "${kos[@]}"
+          fi
+          shopt -u nullglob
+
+          git config user.name "jrjmt"
+          git config user.email "jrjmt@users.noreply.github.com"
+          git add -f .
+          git commit -m "raviole: prebuilt kernel ($(date +%Y%m%d-%H%M))" || echo "Tidak ada perubahan file"
+          git remote set-url origin "https://jrjmt:${{ secrets.BUILD_KERNEL }}@github.com/${TARGET_REPO}.git"
+          git push -u origin "$TARGET_BRANCH" --force
